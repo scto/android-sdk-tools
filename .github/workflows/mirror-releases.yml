@@ -1,0 +1,96 @@
+name: mirror upstream releases
+
+# Kopiert alle Releases (Titel, Text, Status, Dateien) aus msmt2018/android-sdk-tools in dieses Repo.
+# Bereits vorhandene Releases und Dateien werden übersprungen – der Lauf kann beliebig oft wiederholt werden.
+
+on:
+  workflow_dispatch:
+    inputs:
+      upstream:
+        description: 'Quell-Repository'
+        default: msmt2018/android-sdk-tools
+      tags:
+        description: 'Nur diese Tags (durch Leerzeichen getrennt, leer = alle)'
+        default: ''
+
+permissions:
+  contents: write
+
+concurrency:
+  group: mirror-releases
+  cancel-in-progress: false
+
+jobs:
+  mirror:
+    runs-on: ubuntu-latest
+    timeout-minutes: 350
+    env:
+      GH_TOKEN: ${{ github.token }}
+      UPSTREAM: ${{ inputs.upstream || 'msmt2018/android-sdk-tools' }}
+      ONLY_TAGS: ${{ inputs.tags }}
+      REPO: ${{ github.repository }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Releases spiegeln
+        shell: bash
+        run: |
+          set -euo pipefail
+          git remote add upstream "https://github.com/$UPSTREAM.git"
+          git fetch -q --tags upstream || true
+          default_branch=$(gh api "repos/$REPO" --jq .default_branch)
+
+          # Älteste zuerst, damit „Latest“ am Ende auf dem neuesten Release landet.
+          gh api --paginate "repos/$UPSTREAM/releases?per_page=100" --jq '.[] | @base64' | tac > releases.txt
+          echo "Upstream-Releases: $(wc -l < releases.txt)"
+          created=0; skipped=0; uploaded=0
+
+          while read -r row <&3; do
+            rel=$(echo "$row" | base64 -d)
+            tag=$(jq -r .tag_name <<<"$rel")
+            if [ -n "$ONLY_TAGS" ] && ! grep -qw -- "$tag" <<<"$ONLY_TAGS"; then continue; fi
+            title=$(jq -r '.name // .tag_name' <<<"$rel")
+            jq -r '.body // ""' <<<"$rel" > notes.md
+            printf '\n\n---\nGespiegelt von https://github.com/%s/releases/tag/%s\n' "$UPSTREAM" "$tag" >> notes.md
+            flags=()
+            [ "$(jq -r .prerelease <<<"$rel")" = true ] && flags+=(--prerelease)
+            [ "$(jq -r .draft <<<"$rel")" = true ] && flags+=(--draft)
+
+            echo "::group::$tag"
+            if ! gh release view "$tag" -R "$REPO" >/dev/null 2>&1; then
+              # Tag am selben Commit wie upstream, sonst am Standard-Branch.
+              if git rev-parse -q --verify "refs/tags/$tag" >/dev/null && git push -q origin "refs/tags/$tag" 2>/dev/null; then
+                target=()
+              else
+                target=(--target "$default_branch")
+              fi
+              gh release create "$tag" -R "$REPO" --title "$title" --notes-file notes.md "${target[@]}" "${flags[@]}" --latest=false
+              created=$((created + 1))
+            else
+              skipped=$((skipped + 1))
+            fi
+
+            have=$(gh release view "$tag" -R "$REPO" --json assets --jq '.assets[].name' || true)
+            mkdir -p dl
+            while IFS= read -r name <&4; do
+              [ -z "$name" ] && continue
+              if grep -qxF -- "$name" <<<"$have"; then continue; fi
+              gh release download "$tag" -R "$UPSTREAM" -p "$name" -D dl --clobber
+              gh release upload "$tag" -R "$REPO" "dl/$name" --clobber
+              rm -f "dl/$name"
+              uploaded=$((uploaded + 1))
+            done 4< <(jq -r '.assets[].name' <<<"$rel")
+            echo "::endgroup::"
+          done 3< releases.txt
+
+          # „Latest“ wie upstream setzen.
+          latest=$(gh api "repos/$UPSTREAM/releases/latest" --jq .tag_name 2>/dev/null || true)
+          [ -n "$latest" ] && gh release edit "$latest" -R "$REPO" --latest || true
+
+          {
+            echo "### Releases gespiegelt von $UPSTREAM"
+            echo "- neu angelegt: $created, vorhanden: $skipped, Dateien hochgeladen: $uploaded"
+            echo "- Latest: ${latest:-–}"
+          } >> "$GITHUB_STEP_SUMMARY"
